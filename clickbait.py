@@ -1,13 +1,37 @@
 #!/usr/bin/env python
 # coding: utf-8
 
+import sys
+print("=" * 65, flush=True)
+print("🚀 Initializing ClickGuard AI Backend Server...", flush=True)
+print("⏳ Loading PyTorch & HuggingFace Transformers (takes ~30-40s on startup)...", flush=True)
+print("=" * 65, flush=True)
+
 import os
 import re
+import base64
+import io
+import json
 import joblib
+
+print("📦 [1/4] Loading PyTorch compute engine...", flush=True)
 import torch
 import torch.nn as nn
+
+print("📦 [2/4] Loading HuggingFace Transformers & Tokenizers...", flush=True)
+import urllib.error
+import urllib.parse
+import urllib.request
+import wave
 from flask import Flask, request, jsonify, send_file
-from transformers import AutoTokenizer, AutoModelForSequenceClassification
+from transformers import (
+    AutoModel,
+    AutoModelForSequenceClassification,
+    AutoTokenizer,
+    ByT5Tokenizer,
+    T5EncoderModel,
+)
+print("✅ Core deep learning libraries loaded successfully!", flush=True)
 
 # Model paths configuration
 TFIDF_MODEL_PATH = os.path.join("models", "tfidf", "clickbait_model.joblib") if os.path.exists(os.path.join("models", "tfidf", "clickbait_model.joblib")) else "clickbait_model.joblib"
@@ -172,6 +196,48 @@ class FusionClassifier(nn.Module):
         return self.out(x)
 
 
+fusion_model = None
+fusion_distilbert_tokenizer = None
+fusion_distilbert_encoder = None
+fusion_byt5_tokenizer = None
+fusion_byt5_encoder = None
+
+
+def load_fusion_at_startup():
+    global fusion_model, fusion_distilbert_tokenizer, fusion_distilbert_encoder
+    global fusion_byt5_tokenizer, fusion_byt5_encoder
+
+    if not os.path.exists(FUSION_WEIGHTS_PATH):
+        print(
+            f"Fusion model unavailable: trained weights not found at {FUSION_WEIGHTS_PATH}.",
+            flush=True
+        )
+        return
+
+    try:
+        print(f"Loading fusion weights from {FUSION_WEIGHTS_PATH} ...", flush=True)
+        fusion_distilbert_tokenizer = AutoTokenizer.from_pretrained("distilbert-base-uncased")
+        fusion_distilbert_encoder = AutoModel.from_pretrained("distilbert-base-uncased").to(device)
+        fusion_byt5_tokenizer = ByT5Tokenizer.from_pretrained("google/byt5-small")
+        fusion_byt5_encoder = T5EncoderModel.from_pretrained("google/byt5-small").to(device)
+
+        fusion_model = FusionClassifier().to(device)
+        checkpoint = torch.load(FUSION_WEIGHTS_PATH, map_location=device, weights_only=True)
+        state_dict = checkpoint.get("state_dict", checkpoint)
+        fusion_model.load_state_dict(state_dict)
+        fusion_distilbert_encoder.eval()
+        fusion_byt5_encoder.eval()
+        fusion_model.eval()
+        print("Fusion model and feature encoders loaded successfully!", flush=True)
+    except Exception as exc:
+        print(f"Fusion model initialization error: {exc}", flush=True)
+        fusion_model = None
+        fusion_distilbert_tokenizer = None
+        fusion_distilbert_encoder = None
+        fusion_byt5_tokenizer = None
+        fusion_byt5_encoder = None
+
+
 def load_distilbert_at_startup():
     global distilbert_tokenizer, distilbert_model
     try:
@@ -199,6 +265,7 @@ def load_distilbert_at_startup():
 
 # Load DistilBERT once at application startup
 load_distilbert_at_startup()
+load_fusion_at_startup()
 
 
 def predict_headline(headline):
@@ -256,6 +323,46 @@ def predict_distilbert(headline):
     return label, confidence
 
 
+def predict_fusion(headline):
+    """Predict using the notebook's DistilBERT + ByT5 feature-fusion model."""
+    if (
+        not isinstance(headline, str)
+        or not headline.strip()
+        or fusion_model is None
+        or fusion_distilbert_tokenizer is None
+        or fusion_distilbert_encoder is None
+        or fusion_byt5_tokenizer is None
+        or fusion_byt5_encoder is None
+    ):
+        return None, None
+
+    clean_text = basic_preprocess(headline)
+    distilbert_inputs = fusion_distilbert_tokenizer(
+        clean_text,
+        return_tensors="pt",
+        truncation=True,
+        padding=True,
+        max_length=128
+    ).to(device)
+    byt5_inputs = fusion_byt5_tokenizer(
+        clean_text,
+        return_tensors="pt",
+        truncation=True,
+        padding=True,
+        max_length=128
+    ).to(device)
+
+    with torch.no_grad():
+        semantic_features = fusion_distilbert_encoder(**distilbert_inputs).last_hidden_state[:, 0, :]
+        character_features = fusion_byt5_encoder(**byt5_inputs).last_hidden_state.mean(dim=1)
+        fused_features = torch.cat([semantic_features, character_features], dim=1)
+        probabilities = torch.softmax(fusion_model(fused_features), dim=1)[0]
+        prediction = int(torch.argmax(probabilities).item())
+
+    label = "CLICKBAIT" if prediction == 1 else "NOT"
+    return label, float(probabilities[prediction].item())
+
+
 # ----------------------------------------------------
 # Character Adversarial Perturbation Attacks
 # ----------------------------------------------------
@@ -304,6 +411,146 @@ def character_deletion_attack(text):
 app = Flask(__name__, static_folder='.', template_folder='.')
 
 
+def _gemini_api_request(model, payload, api_key):
+    url = (
+        f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent?"
+        f"{urllib.parse.urlencode({'key': api_key})}"
+    )
+    api_request = urllib.request.Request(
+        url,
+        data=json.dumps(payload).encode('utf-8'),
+        headers={'Content-Type': 'application/json'},
+        method='POST'
+    )
+
+    try:
+        with urllib.request.urlopen(api_request, timeout=120) as response:
+            return json.loads(response.read().decode('utf-8'))
+    except urllib.error.HTTPError as exc:
+        try:
+            error_data = json.loads(exc.read().decode('utf-8'))
+            message = error_data.get('error', {}).get('message', 'Gemini rejected the request.')
+        except (json.JSONDecodeError, UnicodeDecodeError):
+            message = 'Gemini rejected the request.'
+        raise RuntimeError(message) from exc
+    except urllib.error.URLError as exc:
+        reason = exc.reason
+        raise RuntimeError(
+            f'Could not connect to the Gemini API ({type(reason).__name__}: {reason}).'
+        ) from exc
+
+
+def _gemini_audio_as_wav(audio_data, mime_type):
+    audio_bytes = base64.b64decode(audio_data)
+    if 'pcm' not in mime_type.lower() and 'l16' not in mime_type.lower():
+        return audio_data, mime_type or 'audio/wav'
+
+    rate = re.search(r'rate=(\d+)', mime_type, re.IGNORECASE)
+    sample_rate = int(rate.group(1)) if rate else 24000
+    wav_buffer = io.BytesIO()
+    with wave.open(wav_buffer, 'wb') as audio_file:
+        audio_file.setnchannels(1)
+        audio_file.setsampwidth(2)
+        audio_file.setframerate(sample_rate)
+        audio_file.writeframes(audio_bytes)
+    return base64.b64encode(wav_buffer.getvalue()).decode('ascii'), 'audio/wav'
+
+
+@app.route('/api/gemini/<action>', methods=['POST'])
+def gemini_action_route(action):
+    if action not in {'neutralize', 'factcheck', 'tts', 'image'}:
+        return jsonify({'error': 'Unknown Gemini action.'}), 404
+
+    data = request.get_json(silent=True) or {}
+    headline = data.get('headline')
+    if not isinstance(headline, str) or not headline.strip():
+        return jsonify({'error': 'Please enter a headline.'}), 400
+    if len(headline) > 2000:
+        return jsonify({'error': 'Headlines must be 2,000 characters or fewer.'}), 400
+
+    api_key = os.environ.get('GEMINI_API_KEY', '').strip()
+    if not api_key:
+        return jsonify({'error': 'Gemini is not configured. Set the GEMINI_API_KEY environment variable and restart the server.'}), 503
+
+    if action == 'neutralize':
+        model = 'gemini-3-flash-preview'
+        payload = {
+            'contents': [{'parts': [{'text': f'Analyze and neutralize this headline: "{headline}". Output JSON with keys "objective", "concise", "journalistic", and "triggers" (array of strings).'}]}],
+            'systemInstruction': {'parts': [{'text': 'Act as an expert news editor and AI ethics researcher. Convert sensational clickbait into objective titles and list psychological triggers.'}]},
+            'generationConfig': {'responseMimeType': 'application/json'}
+        }
+    elif action == 'factcheck':
+        model = 'gemini-3-flash-preview'
+        payload = {
+            'contents': [{'parts': [{'text': f'Search the web and fact-check this headline claim: "{headline}". Provide a cautious verdict and cite the supporting web sources.'}]}],
+            'tools': [{'google_search': {}}]
+        }
+    elif action == 'tts':
+        model = 'gemini-2.5-flash-preview-tts'
+        payload = {
+            'contents': [{'parts': [{'text': f'Say in a dramatic, suspenseful clickbait announcer voice: "{headline}"'}]}],
+            'generationConfig': {
+                'responseModalities': ['AUDIO'],
+                'speechConfig': {'voiceConfig': {'prebuiltVoiceConfig': {'voiceName': 'Fenrir'}}}
+            }
+        }
+    else:
+        model = 'gemini-3.1-flash-lite-image'
+        payload = {
+            'contents': [{'parts': [{'text': f'Create a dramatic YouTube news thumbnail image illustrating: "{headline}"'}]}],
+            'generationConfig': {'responseModalities': ['TEXT', 'IMAGE']}
+        }
+
+    try:
+        result = _gemini_api_request(model, payload, api_key)
+        candidate = (result.get('candidates') or [{}])[0]
+        parts = candidate.get('content', {}).get('parts', [])
+
+        if action == 'neutralize':
+            response_text = next((part.get('text') for part in parts if part.get('text')), '')
+            response_text = re.sub(r'^```(?:json)?\s*|\s*```$', '', response_text.strip(), flags=re.IGNORECASE)
+            neutralized = json.loads(response_text)
+            return jsonify({
+                'objective': neutralized.get('objective', ''),
+                'concise': neutralized.get('concise', ''),
+                'journalistic': neutralized.get('journalistic', ''),
+                'triggers': neutralized.get('triggers', [])
+            })
+
+        if action == 'factcheck':
+            response_text = '\n'.join(part.get('text', '') for part in parts if part.get('text'))
+            metadata = candidate.get('groundingMetadata', {})
+            source_items = metadata.get('groundingChunks', [])
+            source_items += metadata.get('groundingAttributions', [])
+            sources = []
+            seen_urls = set()
+            for item in source_items:
+                web_source = item.get('web', item)
+                title = web_source.get('title')
+                uri = web_source.get('uri')
+                if title and uri and uri not in seen_urls:
+                    sources.append({'title': title, 'uri': uri})
+                    seen_urls.add(uri)
+            return jsonify({'text': response_text, 'sources': sources})
+
+        inline_data = next((part.get('inlineData') for part in parts if part.get('inlineData')), None)
+        if not inline_data or not inline_data.get('data'):
+            raise RuntimeError('Gemini returned no audio.' if action == 'tts' else 'Gemini returned no image.')
+
+        if action == 'tts':
+            audio_data, mime_type = _gemini_audio_as_wav(
+                inline_data['data'], inline_data.get('mimeType', '')
+            )
+            return jsonify({'audio_data': audio_data, 'audio_mime_type': mime_type})
+
+        return jsonify({
+            'image_data': inline_data['data'],
+            'image_mime_type': inline_data.get('mimeType', 'image/png')
+        })
+    except (RuntimeError, json.JSONDecodeError, ValueError) as exc:
+        return jsonify({'error': str(exc) or 'Gemini returned an invalid response.'}), 502
+
+
 @app.route('/', methods=['GET'])
 def serve_home():
     return send_file('clickbait.html')
@@ -328,7 +575,7 @@ def predict_route():
         if tfidf_label is None or bert_label is None:
             return jsonify({"error": "Unable to analyze headline across models."}), 400
 
-        return jsonify({
+        response_data = {
             "headline": headline,
             "model": "compare",
             "tfidf": {
@@ -344,7 +591,16 @@ def predict_route():
             # Default backward-compatible keys
             "prediction": bert_label,
             "confidence": round(bert_conf, 4)
-        })
+        }
+        if fusion_model is not None:
+            fusion_label, fusion_conf = predict_fusion(headline)
+            if fusion_label is not None:
+                response_data["fusion"] = {
+                    "model_name": "DistilBERT + ByT5 Fusion",
+                    "prediction": fusion_label,
+                    "confidence": round(fusion_conf, 4)
+                }
+        return jsonify(response_data)
 
     elif model_choice in ['distilbert', 'bert', 'transformer']:
         label, confidence = predict_distilbert(headline)
@@ -357,6 +613,22 @@ def predict_route():
             "confidence": round(confidence, 4),
             "model": "distilbert",
             "model_name": "DistilBERT Transformer"
+        })
+
+    elif model_choice == 'fusion':
+        if fusion_model is None:
+            return jsonify({
+                "error": "Fusion model unavailable. Train/save fusion_model.pth and restart the server."
+            }), 503
+        label, confidence = predict_fusion(headline)
+        if label is None:
+            return jsonify({"error": "Fusion model could not analyze this headline."}), 503
+        return jsonify({
+            "headline": headline,
+            "prediction": label,
+            "confidence": round(confidence, 4),
+            "model": "fusion",
+            "model_name": "DistilBERT + ByT5 Fusion"
         })
 
     else:
@@ -407,7 +679,7 @@ def adversarial_route():
         if tfidf_orig_label is None or bert_orig_label is None:
             return jsonify({"error": "Unable to analyze headline."}), 400
 
-        return jsonify({
+        response_data = {
             "original": {
                 "headline": headline,
                 "prediction": tfidf_orig_label,
@@ -430,9 +702,31 @@ def adversarial_route():
                     "adversarial": {"prediction": bert_adv_label, "confidence": round(bert_adv_conf, 4)}
                 }
             }
-        })
+        }
+        if fusion_model is not None:
+            fusion_orig_label, fusion_orig_conf = predict_fusion(headline)
+            fusion_adv_label, fusion_adv_conf = predict_fusion(adv_headline)
+            if fusion_orig_label is not None and fusion_adv_label is not None:
+                response_data["compare"]["fusion"] = {
+                    "original": {
+                        "prediction": fusion_orig_label,
+                        "confidence": round(fusion_orig_conf, 4)
+                    },
+                    "adversarial": {
+                        "prediction": fusion_adv_label,
+                        "confidence": round(fusion_adv_conf, 4)
+                    }
+                }
+        return jsonify(response_data)
 
-    predict_fn = predict_distilbert if model_choice in ['distilbert', 'bert', 'transformer'] else predict_headline
+    if model_choice == 'fusion':
+        if fusion_model is None:
+            return jsonify({
+                "error": "Fusion model unavailable. Train/save fusion_model.pth and restart the server."
+            }), 503
+        predict_fn = predict_fusion
+    else:
+        predict_fn = predict_distilbert if model_choice in ['distilbert', 'bert', 'transformer'] else predict_headline
 
     orig_label, orig_conf = predict_fn(headline)
     adv_label, adv_conf = predict_fn(adv_headline)
@@ -452,7 +746,9 @@ def adversarial_route():
             "confidence": round(adv_conf, 4)
         },
         "attack_type": attack_type,
-        "model": "distilbert" if model_choice in ['distilbert', 'bert', 'transformer'] else "tfidf"
+        "model": "fusion" if model_choice == 'fusion' else (
+            "distilbert" if model_choice in ['distilbert', 'bert', 'transformer'] else "tfidf"
+        )
     })
 
 
@@ -488,12 +784,13 @@ def explain_prediction(headline):
 
     try:
         clean_text = basic_preprocess(headline)
+        pred_label_idx = 1 if label == "CLICKBAIT" else 0
         exp = lime_explainer.explain_instance(
             clean_text,
             lime_predict_pipeline,
-            num_features=6
+            num_features=6,
+            labels=(pred_label_idx,),
         )
-        pred_label_idx = 1 if label == "CLICKBAIT" else 0
         feature_weights = exp.as_list(label=pred_label_idx)
 
         explanation_items = []
@@ -535,18 +832,30 @@ def explain_route():
 def metrics_route():
     return jsonify({
         "metrics": {
-            "accuracy": 0.9438,
-            "precision": 0.9488,
-            "recall": 0.9446,
-            "f1_score": 0.9467
+            "accuracy": 0.8328,
+            "precision": 0.8706,
+            "recall": 0.8032,
+            "f1_score": 0.8355
         },
         "distilbert_metrics": {
-            "accuracy": 0.9612,
-            "precision": 0.9640,
-            "recall": 0.9580,
-            "f1_score": 0.9610,
+            "accuracy": 0.5028,
+            "precision": 0.7179,
+            "recall": 0.0979,
+            "f1_score": 0.1723,
             "architecture": "DistilBERT (distilbert-base-uncased)",
             "max_length": 128
+        },
+        "fusion_metrics": {
+            "test_samples": 3787,
+            "positive_class": "CLICKBAIT",
+            "clean": {
+                "accuracy": 0.8817,
+                "precision": 0.8326,
+                "recall": 0.9715,
+                "f1_score": 0.8967
+            },
+            "roc_auc": 0.976,
+            "evaluation": "Reported in the ICEAMST research paper."
         },
         "dataset": {
             "train_samples": 30296,
@@ -554,7 +863,7 @@ def metrics_route():
             "test_samples": 3787
         },
         "model_info": {
-            "model_type": "TF-IDF + Logistic Regression & DistilBERT Transformer",
+            "model_type": "TF-IDF + Logistic Regression, DistilBERT Transformer, and optional DistilBERT + ByT5 Fusion",
             "vectorizer": "TF-IDF (1-2 N-Grams)",
             "transformer_model": "DistilBERT (66M params)",
             "adversarial_status": "Enabled (Substitution, Insertion, Deletion)",
@@ -563,6 +872,7 @@ def metrics_route():
         "status": {
             "model_online": True,
             "distilbert_online": distilbert_model is not None,
+            "fusion_online": fusion_model is not None,
             "api_connected": True,
             "explainability_available": lime_explainer is not None,
             "adversarial_available": True
@@ -571,5 +881,8 @@ def metrics_route():
 
 
 if __name__ == "__main__":
-    print("Starting Flask application on http://127.0.0.1:5000 ...")
+    print("\n" + "=" * 65, flush=True)
+    print("✨ ClickGuard AI Server is LIVE and READY!", flush=True)
+    print("🌐 Open in your browser: http://127.0.0.1:5000", flush=True)
+    print("=" * 65 + "\n", flush=True)
     app.run(host="127.0.0.1", port=5000, debug=False)
