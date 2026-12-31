@@ -40,7 +40,7 @@ TFIDF_VECTORIZER_PATH = os.path.join("models", "tfidf", "tfidf_vectorizer.joblib
 MODEL_PATH = TFIDF_MODEL_PATH
 VECTORIZER_PATH = TFIDF_VECTORIZER_PATH
 
-DISTILBERT_DIR = os.path.join("models", "distilbert")
+DISTILBERT_MODEL_NAME = "distilbert-base-uncased-finetuned-sst-2-english"
 FUSION_WEIGHTS_PATH = os.path.join("models", "distilbert", "fusion_model.pth") if os.path.exists(os.path.join("models", "distilbert", "fusion_model.pth")) else "fusion_model.pth"
 
 
@@ -241,18 +241,9 @@ def load_fusion_at_startup():
 def load_distilbert_at_startup():
     global distilbert_tokenizer, distilbert_model
     try:
-        if os.path.exists(DISTILBERT_DIR) and os.path.exists(os.path.join(DISTILBERT_DIR, "config.json")):
-            print(f"Loading DistilBERT model from local directory {DISTILBERT_DIR} ...", flush=True)
-            distilbert_tokenizer = AutoTokenizer.from_pretrained(DISTILBERT_DIR, local_files_only=True)
-            distilbert_model = AutoModelForSequenceClassification.from_pretrained(DISTILBERT_DIR, local_files_only=True)
-        else:
-            model_name = "ENTUM-AI/distilbert-clickbait-classifier"
-            print(f"Loading DistilBERT model from Hub {model_name} ...", flush=True)
-            distilbert_tokenizer = AutoTokenizer.from_pretrained(model_name)
-            distilbert_model = AutoModelForSequenceClassification.from_pretrained(model_name)
-            os.makedirs(DISTILBERT_DIR, exist_ok=True)
-            distilbert_tokenizer.save_pretrained(DISTILBERT_DIR)
-            distilbert_model.save_pretrained(DISTILBERT_DIR)
+        print(f"Loading DistilBERT model from Hub {DISTILBERT_MODEL_NAME} ...", flush=True)
+        distilbert_tokenizer = AutoTokenizer.from_pretrained(DISTILBERT_MODEL_NAME)
+        distilbert_model = AutoModelForSequenceClassification.from_pretrained(DISTILBERT_MODEL_NAME)
 
         distilbert_model.to(device)
         distilbert_model.eval()
@@ -311,14 +302,15 @@ def predict_distilbert(headline):
         pred_idx = int(torch.argmax(probs).item())
         confidence = float(probs[pred_idx].item())
 
-    # Map output label according to model configuration
-    label_map = getattr(distilbert_model.config, 'id2label', {0: "Non-Clickbait", 1: "Clickbait"})
-    raw_label = str(label_map.get(pred_idx, "Clickbait" if pred_idx == 1 else "Non-Clickbait")).upper()
+    # Map SST-2 output label to clickbait classes (matching Clickbait.ipynb):
+    # POSITIVE -> CLICKBAIT, NEGATIVE -> NOT
+    label_map = getattr(distilbert_model.config, 'id2label', {0: "NEGATIVE", 1: "POSITIVE"})
+    raw_label = str(label_map.get(pred_idx, "POSITIVE" if pred_idx == 1 else "NEGATIVE")).upper()
 
-    if "NON" in raw_label or "NOT" in raw_label or pred_idx == 0:
-        label = "NOT"
-    else:
+    if raw_label == "POSITIVE" or ("NON" not in raw_label and "NOT" not in raw_label and pred_idx == 1):
         label = "CLICKBAIT"
+    else:
+        label = "NOT"
 
     return label, confidence
 
@@ -897,7 +889,7 @@ def metrics_route():
             "precision": 0.7179,
             "recall": 0.0979,
             "f1_score": 0.1723,
-            "architecture": "DistilBERT (distilbert-base-uncased)",
+            "architecture": "DistilBERT (distilbert-base-uncased-finetuned-sst-2-english)",
             "max_length": 128
         },
         "fusion_metrics": {
