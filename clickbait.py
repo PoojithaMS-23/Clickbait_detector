@@ -323,44 +323,52 @@ def predict_distilbert(headline):
     return label, confidence
 
 
-def predict_fusion(headline):
-    """Predict using the notebook's DistilBERT + ByT5 feature-fusion model."""
+def fusion_predict_pipeline(headlines):
+    """Return class probabilities for a batch of headlines using the fusion model."""
     if (
-        not isinstance(headline, str)
-        or not headline.strip()
-        or fusion_model is None
+        fusion_model is None
         or fusion_distilbert_tokenizer is None
         or fusion_distilbert_encoder is None
         or fusion_byt5_tokenizer is None
         or fusion_byt5_encoder is None
     ):
-        return None, None
+        raise RuntimeError("Fusion model or feature encoders are unavailable.")
 
-    clean_text = basic_preprocess(headline)
+    clean_texts = [basic_preprocess(text) for text in headlines]
     distilbert_inputs = fusion_distilbert_tokenizer(
-        clean_text,
+        clean_texts,
         return_tensors="pt",
         truncation=True,
         padding=True,
         max_length=128
     ).to(device)
     byt5_inputs = fusion_byt5_tokenizer(
-        clean_text,
+        clean_texts,
         return_tensors="pt",
         truncation=True,
         padding=True,
         max_length=128
     ).to(device)
 
-    with torch.no_grad():
+    with torch.inference_mode():
         semantic_features = fusion_distilbert_encoder(**distilbert_inputs).last_hidden_state[:, 0, :]
-        character_features = fusion_byt5_encoder(**byt5_inputs).last_hidden_state.mean(dim=1)
+        byt5_hidden = fusion_byt5_encoder(**byt5_inputs).last_hidden_state
+        mask = byt5_inputs["attention_mask"].unsqueeze(-1).to(byt5_hidden.dtype)
+        character_features = (byt5_hidden * mask).sum(dim=1) / mask.sum(dim=1).clamp_min(1)
         fused_features = torch.cat([semantic_features, character_features], dim=1)
-        probabilities = torch.softmax(fusion_model(fused_features), dim=1)[0]
-        prediction = int(torch.argmax(probabilities).item())
+        probabilities = torch.softmax(fusion_model(fused_features), dim=1)
+    return probabilities.cpu().numpy()
 
+
+def predict_fusion(headline):
+    """Predict using the notebook's DistilBERT + ByT5 feature-fusion model."""
+    if not isinstance(headline, str) or not headline.strip():
+        return None, None
+
+    probabilities = fusion_predict_pipeline([headline])[0]
+    prediction = int(probabilities.argmax())
     label = "CLICKBAIT" if prediction == 1 else "NOT"
-    return label, float(probabilities[prediction].item())
+    return label, float(probabilities[prediction])
 
 
 # ----------------------------------------------------
@@ -753,7 +761,7 @@ def adversarial_route():
 
 
 # ----------------------------------------------------
-# LIME Explainability
+# Text Explainability
 # ----------------------------------------------------
 try:
     print("Initializing LIME text explainer...", flush=True)
@@ -771,39 +779,70 @@ def lime_predict_pipeline(texts):
     return baseline_model.predict_proba(text_tfidf)
 
 
-def explain_prediction(headline):
+def explain_prediction(headline, model_choice="tfidf", method="lime"):
     if headline is None or not isinstance(headline, str) or not headline.strip():
         return None, None, None, None
 
-    label, confidence = predict_headline(headline)
+    if model_choice == "fusion":
+        if fusion_model is None:
+            return None, None, None, "Fusion model unavailable."
+        predict_pipeline = fusion_predict_pipeline
+        label, confidence = predict_fusion(headline)
+    else:
+        predict_pipeline = lime_predict_pipeline
+        label, confidence = predict_headline(headline)
+
     if label is None:
         return None, None, None, None
 
-    if lime_explainer is None:
-        return label, confidence, [], "LIME explainer unavailable."
-
     try:
-        clean_text = basic_preprocess(headline)
         pred_label_idx = 1 if label == "CLICKBAIT" else 0
-        exp = lime_explainer.explain_instance(
-            clean_text,
-            lime_predict_pipeline,
-            num_features=6,
-            labels=(pred_label_idx,),
-        )
-        feature_weights = exp.as_list(label=pred_label_idx)
+        if method == "lime":
+            if lime_explainer is None:
+                return label, confidence, None, "LIME explainer unavailable."
+            options = {"num_features": 6, "labels": (pred_label_idx,)}
+            if model_choice == "fusion":
+                options["num_samples"] = 300
+            exp = lime_explainer.explain_instance(
+                basic_preprocess(headline),
+                predict_pipeline,
+                **options,
+            )
+            feature_weights = exp.as_list(label=pred_label_idx)
+            explanation_items = [
+                {"word": str(word), "weight": round(float(weight), 4)}
+                for word, weight in feature_weights
+            ]
+        else:
+            import numpy as np
+            import shap
 
-        explanation_items = []
-        for word, weight in feature_weights:
-            explanation_items.append({
-                "word": str(word),
-                "weight": round(float(weight), 4)
-            })
+            explainer = shap.Explainer(predict_pipeline, fusion_distilbert_tokenizer)
+            shap_values = explainer(
+                [headline],
+                max_evals=100,
+                batch_size=8,
+            )
+            values = np.asarray(shap_values.values)
+            tokens = np.asarray(shap_values.data, dtype=object)
+            if values.ndim == 3:
+                weights = values[0, :, pred_label_idx]
+            elif values.ndim == 2:
+                weights = values[0]
+            else:
+                raise ValueError(f"Unexpected SHAP values shape: {values.shape}")
+            if tokens.ndim > 1:
+                tokens = tokens[0]
+            explanation_items = [
+                {"word": str(token), "weight": round(float(weight), 4)}
+                for token, weight in zip(tokens, weights)
+                if str(token).strip()
+            ]
 
         return label, confidence, explanation_items, None
     except Exception as err:
-        print("LIME explanation error:", err)
-        return label, confidence, [], str(err)
+        print(f"{method.upper()} explanation error:", err)
+        return label, confidence, None, str(err)
 
 
 @app.route('/explain', methods=['POST'])
@@ -816,14 +855,30 @@ def explain_route():
     if headline is None or not isinstance(headline, str) or not headline.strip():
         return jsonify({"error": "Please enter a headline."}), 400
 
-    label, confidence, explanation, err_msg = explain_prediction(headline)
+    model_choice = str(data.get("model", "tfidf")).lower().strip()
+    method = str(data.get("method", "lime")).lower().strip()
+    if model_choice not in ("tfidf", "fusion"):
+        return jsonify({"error": "Explainability supports the tfidf and fusion models."}), 400
+    if method not in ("lime", "shap"):
+        return jsonify({"error": "Explanation method must be lime or shap."}), 400
+    if method == "shap" and model_choice != "fusion":
+        return jsonify({"error": "SHAP explanations are currently available for the fusion model."}), 400
+
+    label, confidence, explanation, err_msg = explain_prediction(headline, model_choice, method)
     if label is None:
-        return jsonify({"error": "Unable to analyze headline."}), 400
+        status = 503 if model_choice == "fusion" else 400
+        return jsonify({"error": err_msg or "Unable to analyze headline."}), status
+    if err_msg:
+        status = 503 if "unavailable" in err_msg.lower() or method == "shap" else 500
+        return jsonify({"error": err_msg}), status
 
     return jsonify({
         "headline": headline,
         "prediction": label,
         "confidence": round(confidence, 4),
+        "model": model_choice,
+        "explainer": method,
+        "explained_class": label,
         "explanation": explanation
     })
 
@@ -867,7 +922,7 @@ def metrics_route():
             "vectorizer": "TF-IDF (1-2 N-Grams)",
             "transformer_model": "DistilBERT (66M params)",
             "adversarial_status": "Enabled (Substitution, Insertion, Deletion)",
-            "explainability": "LIME"
+            "explainability": "LIME and SHAP"
         },
         "status": {
             "model_online": True,

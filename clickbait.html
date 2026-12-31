@@ -587,6 +587,8 @@
 
         // Explainability
         const [xaiHeadline, setXaiHeadline] = useState("");
+        const [xaiModel, setXaiModel] = useState("fusion");
+        const [xaiMethod, setXaiMethod] = useState("lime");
         const [isExplaining, setIsExplaining] = useState(false);
         const [xaiResult, setXaiResult] = useState(null);
 
@@ -822,14 +824,18 @@
             const res = await fetch("/explain", {
               method: "POST",
               headers: { "Content-Type": "application/json" },
-              body: JSON.stringify({ headline: xaiHeadline }),
+              body: JSON.stringify({
+                headline: xaiHeadline,
+                model: xaiModel,
+                method: xaiMethod,
+              }),
             });
-            if (!res.ok) throw new Error("API error");
             const data = await res.json();
+            if (!res.ok) throw new Error(data.error || "API error");
             setXaiResult(data);
           } catch (e) {
             setXaiResult({
-              error: e.message || "Could not generate a LIME explanation.",
+              error: e.message || "Could not generate the explanation.",
             });
           } finally {
             setIsExplaining(false);
@@ -1303,7 +1309,7 @@
                 )}
               </section>
 
-              {/* Module 04: LIME Feature Attribution */}
+              {/* Module 04: Model Feature Attribution */}
               <section
                 id="explainability-section"
                 className="glass-card p-8 sm:p-12 space-y-8 border-2 border-pink-200/80 shadow-card-lg"
@@ -1313,21 +1319,54 @@
                     Module 04 • Explainable AI (XAI)
                   </span>
                   <h2 className="font-heading text-3xl sm:text-4xl font-black text-slate-950">
-                    LIME Feature Attribution
+                    LIME & SHAP Feature Attribution
                   </h2>
                   <p className="text-base sm:text-lg font-bold text-slate-800 mt-1">
-                    Inspect token-level attributions. Positive weights support
-                    the clickbait label; negative weights indicate journalistic
-                    balance.
+                    Choose the model and explainer. Positive weights support
+                    the explained class; negative weights support the other
+                    class. SHAP is available for the fusion model.
                   </p>
                 </div>
 
                 <div className="space-y-4">
+                  <label className="block space-y-2">
+                    <span className="text-sm font-black text-slate-800">
+                      Prediction model
+                    </span>
+                    <select
+                      value={xaiModel}
+                      onChange={(e) => {
+                        setXaiModel(e.target.value);
+                        if (e.target.value !== "fusion" && xaiMethod === "shap") {
+                          setXaiMethod("lime");
+                        }
+                      }}
+                      className="w-full p-4 rounded-xl bg-white border-2 border-slate-300 text-slate-950 font-bold focus:outline-none focus:ring-4 focus:ring-pink-200 focus:border-pink-600"
+                    >
+                      <option value="tfidf">TF-IDF N-Gram</option>
+                      <option value="fusion">DistilBERT + ByT5 Fusion</option>
+                    </select>
+                  </label>
+                  <label className="block space-y-2">
+                    <span className="text-sm font-black text-slate-800">
+                      Explanation method
+                    </span>
+                    <select
+                      value={xaiMethod}
+                      onChange={(e) => setXaiMethod(e.target.value)}
+                      className="w-full p-4 rounded-xl bg-white border-2 border-slate-300 text-slate-950 font-bold focus:outline-none focus:ring-4 focus:ring-pink-200 focus:border-pink-600"
+                    >
+                      <option value="lime">LIME</option>
+                      <option value="shap" disabled={xaiModel !== "fusion"}>
+                        SHAP (fusion model)
+                      </option>
+                    </select>
+                  </label>
                   <textarea
                     rows="2"
                     value={xaiHeadline}
                     onChange={(e) => setXaiHeadline(e.target.value)}
-                    placeholder="Enter headline for LIME explanation..."
+                    placeholder="Enter headline to explain..."
                     className="w-full p-5 sm:p-6 rounded-2xl bg-white border-2 border-slate-300 text-slate-950 font-bold text-lg sm:text-xl focus:outline-none focus:ring-4 focus:ring-pink-200 focus:border-pink-600 shadow-inner placeholder:text-slate-500"
                   />
                   <button
@@ -1337,7 +1376,7 @@
                   >
                     {isExplaining
                       ? "Computing Feature Weights..."
-                      : "🔍 Explain Prediction with LIME"}
+                      : `Explain ${xaiModel === "fusion" ? "Fusion" : "TF-IDF"} Prediction with ${xaiMethod.toUpperCase()}`}
                   </button>
                 </div>
 
@@ -1354,7 +1393,7 @@
                       <>
                         <div className="p-4 rounded-xl bg-white border-2 border-pink-200 flex items-center justify-between">
                           <span className="text-base sm:text-lg font-black text-slate-950">
-                            Model Prediction:{" "}
+                            {xaiResult.model} prediction:{" "}
                             <span className="text-pink-700">
                               {xaiResult.prediction}
                             </span>
@@ -1365,6 +1404,10 @@
                           </span>
                         </div>
 
+                        <p className="text-sm font-black uppercase tracking-wide text-slate-700">
+                          {xaiResult.explainer} token attribution for{" "}
+                          {xaiResult.explained_class}
+                        </p>
                         <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                           {xaiResult.explanation?.map((item, idx) => (
                             <div

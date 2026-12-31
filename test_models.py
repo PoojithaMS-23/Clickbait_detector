@@ -65,8 +65,18 @@ def run_tests():
             "attack_type": "substitution",
             "model": "compare"
         }),
-        ("TEST 9C: Existing LIME Explainability", "/explain", {
+        ("TEST 9C: TF-IDF LIME Explainability", "/explain", {
             "headline": "You won't believe what happened next!"
+        }),
+        ("TEST 9D: Fusion LIME Explainability", "/explain", {
+            "headline": "You won't believe what happened next!",
+            "model": "fusion",
+            "method": "lime"
+        }),
+        ("TEST 9E: Fusion SHAP Explainability", "/explain", {
+            "headline": "You won't believe what happened next!",
+            "model": "fusion",
+            "method": "shap"
         })
     ]
 
@@ -77,6 +87,21 @@ def run_tests():
     for name, endpoint, payload in tests:
         try:
             res = make_post(endpoint, payload)
+            if endpoint == "/explain":
+                expected_model = payload.get("model", "tfidf")
+                expected_method = payload.get("method", "lime")
+                explanation = res.get("explanation")
+                if res.get("model") != expected_model or res.get("explainer") != expected_method:
+                    raise AssertionError("Explanation response returned the wrong model or method.")
+                if not isinstance(explanation, list) or not explanation:
+                    raise AssertionError("Explanation response contains no token attribution results.")
+                if any(
+                    not isinstance(item, dict)
+                    or not isinstance(item.get("word"), str)
+                    or not isinstance(item.get("weight"), (int, float))
+                    for item in explanation
+                ):
+                    raise AssertionError("Explanation response has an invalid attribution item.")
             print(f"\n[PASS] {name}")
             print(json.dumps(res, indent=2))
             results.append((name, True, res))
